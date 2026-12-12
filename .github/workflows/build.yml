@@ -218,8 +218,12 @@ jobs:
           apksigner="$(find "$ANDROID_HOME/build-tools" -mindepth 2 -maxdepth 2 -name apksigner | sort -V | tail -n 1)"
           "$apksigner" verify --verbose --print-certs dist/halo-android-release/app-release.apk | tee "$RUNNER_TEMP/android-signature.txt"
           if [ -n "$EXPECTED_CERTIFICATE" ]; then
-            actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/android-signature.txt")"
-            test "$actual" = "$EXPECTED_CERTIFICATE"
+            grep -Fxq 'Number of signers: 1' "$RUNNER_TEMP/android-signature.txt"
+            actual="$(sed -nE 's/^(Signer #[0-9]+|V[0-9]+ Signer:) certificate SHA-256 digest: //p' "$RUNNER_TEMP/android-signature.txt" | sort -u)"
+            if [ "$actual" != "$EXPECTED_CERTIFICATE" ]; then
+              echo "::error::Release APK certificate does not match ANDROID_SIGNING_CERT_SHA256"
+              exit 1
+            fi
           fi
 
       # the touch controls' layout and gyroscope maths (the runner's JDK)
