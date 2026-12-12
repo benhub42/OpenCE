@@ -26,6 +26,10 @@ on:
       - "**.md"
   workflow_dispatch:
     inputs:
+      android_only:
+        description: "Build only Android (requires the permanent signing key)"
+        type: boolean
+        default: false
       profile:
         description: "Also build the profiling flavour (configure.py --profile) on Linux"
         type: boolean
@@ -46,6 +50,7 @@ env:
 
 jobs:
   linux:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.android_only }}
     # Arch Linux has what the build needs as packages: clang 22 (for the
     # profile-guided optimisation in pgo/), and CMake, pkg-config and
     # wayland-scanner for the SDL 3 that the portable build brings. The build
@@ -175,7 +180,14 @@ jobs:
       - name: Signing key
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.android_only }}
         run: |
+          umask 077
+          if [ "$ANDROID_ONLY" = true ] && { [ -z "$KEYSTORE" ] || [ -z "$KEYSTORE_PASSWORD" ]; }; then
+            echo "::error::Android release builds require ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD"
+            exit 1
+          fi
           if [ -n "$KEYSTORE" ]; then
             printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/halo.keystore"
             echo "HALO_ANDROID_KEYSTORE=$RUNNER_TEMP/halo.keystore" >> "$GITHUB_ENV"
@@ -192,6 +204,23 @@ jobs:
         env:
           HALO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: python3 tools/ci_build.py android release
+
+      - name: Verify the release signing certificate
+        env:
+          EXPECTED_CERTIFICATE: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+          ANDROID_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.android_only }}
+        run: |
+          set -euo pipefail
+          if [ "$ANDROID_ONLY" = true ] && [ -z "$EXPECTED_CERTIFICATE" ]; then
+            echo "::error::Set ANDROID_SIGNING_CERT_SHA256 to the permanent key's certificate fingerprint"
+            exit 1
+          fi
+          apksigner="$(find "$ANDROID_HOME/build-tools" -mindepth 2 -maxdepth 2 -name apksigner | sort -V | tail -n 1)"
+          "$apksigner" verify --verbose --print-certs dist/halo-android-release/app-release.apk | tee "$RUNNER_TEMP/android-signature.txt"
+          if [ -n "$EXPECTED_CERTIFICATE" ]; then
+            actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/android-signature.txt")"
+            test "$actual" = "$EXPECTED_CERTIFICATE"
+          fi
 
       # the touch controls' layout and gyroscope maths (the runner's JDK)
       - name: Test the touch layout and MCC importer
@@ -215,6 +244,7 @@ jobs:
           retention-days: 3
 
   windows:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.android_only }}
     # The runner image has LLVM, Python and Visual Studio's x86 libraries and
     # Windows SDK.
     runs-on: windows-2025
@@ -296,6 +326,7 @@ jobs:
           retention-days: 3
 
   web:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.android_only }}
     # Emscripten (emsdk, the version below, cached) builds the web port's
     # site (port/web/README.md); the tests check its graph, the page's
     # importer and service worker, its sockets, that it starts in a
