@@ -43,6 +43,7 @@ THIRD_PARTY = BUILD / "third_party"
 MUSL_VERSION = "1.2.5"
 MUSL_DIR = THIRD_PARTY / f"musl-{MUSL_VERSION}"
 MUSL_URL = f"https://musl.libc.org/releases/musl-{MUSL_VERSION}.tar.gz"
+MUSL_MIRROR_URL = f"https://distfiles.macports.org/musl/musl-{MUSL_VERSION}.tar.gz"
 # (as tools/windows_build.py's and tools/linux_sysroot.py's SDL_VERSION)
 # (the download's SHA-256, and the tag's commit, when they were pinned)
 MUSL_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
@@ -182,17 +183,29 @@ def check_sdl_commit(directory: Path) -> None:
         raise SystemExit(f"SDL3 {SDL_TAG} is {commit}, not the pinned {SDL_COMMIT}")
 
 
+def download_musl(archive: Path) -> None:
+    for url in (MUSL_URL, MUSL_MIRROR_URL):
+        print(f"Downloading {url}", flush=True)
+        try:
+            subprocess.run(["curl", "-sSfL", "--connect-timeout", "15", "--max-time", "120",
+                            "-o", str(archive), url], check=True)
+        except subprocess.CalledProcessError:
+            if url == MUSL_MIRROR_URL:
+                raise
+            continue
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if digest != MUSL_SHA256:
+            archive.unlink()
+            raise SystemExit(f"{url}: SHA-256 {digest}, not the pinned {MUSL_SHA256}")
+        return
+
+
 def fetch_third_party() -> None:
     """Download musl and SDL3 (configure time, once)."""
     THIRD_PARTY.mkdir(parents=True, exist_ok=True)
     if not MUSL_DIR.is_dir():
-        print(f"Downloading {MUSL_URL}")
         archive = THIRD_PARTY / f"musl-{MUSL_VERSION}.tar.gz"
-        subprocess.run(["curl", "-sSfL", "-o", str(archive), MUSL_URL], check=True)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        if digest != MUSL_SHA256:
-            archive.unlink()
-            raise SystemExit(f"{MUSL_URL}: SHA-256 {digest}, not the pinned {MUSL_SHA256}")
+        download_musl(archive)
         subprocess.run(["tar", "xzf", archive.name], cwd=THIRD_PARTY, check=True)
         archive.unlink()
     if not SDL_DIR.is_dir():
