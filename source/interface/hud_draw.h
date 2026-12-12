@@ -24,6 +24,8 @@ enum hud_draw_flags
 	_hud_draw_flashing_bit = 0,
 	_hud_draw_disabled_bit,
 	_hud_draw_in_multiplayer_bit,
+	_hud_draw_half_digit_advance_bit, /* port: CE paired ammo counters */
+	_hud_draw_halo_pc_waypoint_bit, /* port: a CE waypoint's distance (hud_nav_points.c) */
 
 	NUMBER_OF_HUD_DRAW_FLAGS
 };
@@ -144,6 +146,11 @@ void hud_draw_numbers(
 	short draw_flags,
 	long flash_reference_time,
 	real override_scale);
+
+/* port: the left of the last picture drawn, in the window's units
+(hud_unit.c: the motion sensor's, which the text chat goes above:
+port/linux/game/network_chat.c) */
+extern short hud_draw_last_left;
 
 /* ---------- public code */
 

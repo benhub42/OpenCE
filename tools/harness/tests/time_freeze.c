@@ -57,6 +57,14 @@ static void *data_iterator_next(struct data_iterator *iterator)
 static int bad_object_reads;
 #define object_get(index) ((index) < 0 ? (bad_object_reads++, &objects[0]) : &objects[(index)])
 
+static int updates[32];
+
+static boolean object_update(long object_index)
+{
+	updates[object_index]++;
+	return TRUE;
+}
+
 #include "under_test.inc"
 
 static void world(void)
@@ -153,6 +161,27 @@ int main(int argc, char **argv)
 		CHECK(time_freeze_wanted(), "the freeze went off for a cinematic");
 		cinematic = FALSE;
 		CHECK(time_freeze_active(), "not frozen after the cinematic");
+		return 0;
+	}
+	/* the callback used by both object-update passes keeps ordinary updates,
+	then updates only the player's root while frozen */
+	CASE("object-updates")
+	{
+		clock_now = 10;
+		CHECK(object_update_unfrozen(3) && object_update_unfrozen(4), "ordinary updates refused");
+		time_freeze_set(TRUE);
+		CHECK(object_update_unfrozen(3), "the player's update refused");
+		CHECK(!object_update_unfrozen(4), "another object's update allowed while frozen");
+		CHECK(updates[3] == 2 && updates[4] == 1, "the wrong objects updated");
+		objects[3].object.parent_object_index = 7;
+		clock_now++;
+		CHECK(object_update_unfrozen(7), "the player's vehicle did not update");
+		CHECK(!object_update_unfrozen(3), "the seated player updated separately from its vehicle");
+		cinematic = TRUE;
+		CHECK(object_update_unfrozen(4), "a cinematic's object did not update");
+		cinematic = FALSE;
+		time_freeze_set(FALSE);
+		CHECK(object_update_unfrozen(4) && updates[4] == 3, "updates did not resume");
 		return 0;
 	}
 

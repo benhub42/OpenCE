@@ -16,6 +16,7 @@ and the two JNIEnv functions it calls (GetArrayLength, SetIntArrayRegion).
 
 typedef int32_t jint;
 typedef int32_t jsize;
+typedef uint8_t jboolean;
 typedef float jfloat;
 typedef void *jclass;
 typedef void *jintArray;

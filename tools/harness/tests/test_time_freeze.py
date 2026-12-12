@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, function, mutated, read, run  # noqa: E402
 
-CASES = ["player-only", "vehicle", "players", "clock-back", "network", "cinematic"]
+CASES = ["player-only", "vehicle", "players", "clock-back", "network", "cinematic", "object-updates"]
 FUNCTIONS = ("time_freeze_set", "time_freeze_wanted", "time_freeze_active", "time_freeze_find_roots",
              "time_freeze_object_updates")
 
@@ -40,6 +40,7 @@ def generated(fault=None, faulty_function=None):
         if fault and name == faulty_function:
             code = mutated(code, *fault)
         text += code + "\n"
+    text += function(read("source/objects/objects.c"), "object_update_unfrozen") + "\n"
     return (("under_test.inc", text),)
 
 

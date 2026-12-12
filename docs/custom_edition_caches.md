@@ -107,7 +107,16 @@ would not fit; `debug.txt` has the details.
 
 A Custom Edition campaign map has no next level: winning it ends the game
 as the campaign's last level does (alone) or plays it again (network
-co-op), and it is not the campaign's saved game.
+co-op), and it is not the campaign's saved game. A campaign whose scripts
+name the next level with `map_name` (`(map_name "c20")`) moves on to it:
+the level ends as a won one does, and the next is that Custom Edition
+campaign map (`custom_maps\c20`), alone or for every machine of a network
+co-op game (a dedicated server plays its rotation's next entry, as after
+any won level). A map's script may name no other map, and one that names no
+campaign map present does nothing (`debug.txt` says so); the console's
+`map_name` loads any map, as before (`main_script_map_name`, main.c).
+Global initializers may not change maps, including through a static script:
+the map is not ready yet. Such a call is logged and does nothing.
 
 ### From the console
 
@@ -250,13 +259,29 @@ changed:
   numbers (Chimera's `hud_bitmap_scale.cpp`): crosshair and overlay items
   keep their scale. A number's scale is not its
   digits', so a flagged number keeps the flag and `hud_draw_numbers` draws
-  its digits at half their size, spaced as the digits tag says. A bitmap may ask the
-  same of every element that draws it, with Halo PC's bitmap flags *half hud
-  scale* and *force hud use highres scale* (Invader's `bitmap.json`): an
-  element drawing such a bitmap (a static or meter, its bitmap after its
-  placement; a crosshair's or overlay's items, their crosshair's or
-  overlay's) gets half its scale too. None of the 18 Custom Edition maps on
-  hand, nor `bitmaps.map`, sets either.
+  its digits at half their size, spaced as the digits tag says. A bitmap
+  with the HUD scale flags Chimera reads (Invader's `bitmap.json`) is drawn
+  at the flags' scale instead, whatever the element's flag: *half hud scale*
+  at half its size, *quarter hud scale* at a quarter; *disable highres
+  scale* keeps the element's flag from halving an unflagged one. The
+  [halopc-restored](https://github.com/Aerocatia/halopc-restored) resource
+  maps' HUD bitmaps have four times the stock ones' pixels and set both
+  scale flags, the half for MCC's doubled HUD canvas and the quarter for
+  Halo PC: drawn at a quarter, they are the stock HUD's size, the ammo icons
+  and meters of flagged elements too (checked against the Xbox maps' HUD on
+  Coldsnap 20th Anniversary XL, which uses them). An element drawing such a
+  bitmap (a static or meter, its bitmap after its placement; a crosshair's
+  or overlay's items, their crosshair's or overlay's) gets the bitmap's
+  scale; the digits, the message icons, the triangle over a teammate, the
+  waypoints' arrows and the damage indicators, which have no placement of
+  their own, get it as they are drawn (`custom_edition_hud_scale.c`).
+  With replacement digits, the map's flags still control number placement
+  and waypoint spacing. A higher-resolution replacement scales the glyph
+  pixels to fit that layout. See the [before-and-after comparison on Bigass
+  v1.6](images/ce-hud-digit-replacement.jpg) with the same map and a 2x digit
+  texture replacement. None of
+  the 18 Custom Edition maps on hand, nor the stock `bitmaps.map`, sets these
+  flags.
 - **Maps made around Halo PC's own behaviour.** Chimera fixes Halo PC to draw
   as the Xbox does, and keeps a list of the maps made around Halo PC's way
   instead, by map name (in lower case) and tag data checksum, with the
@@ -273,6 +298,9 @@ changed:
   Not yet: Halo PC's fixed-function meters (`gearbox_meters`), its
   transparent chicago multiply, bump attenuation and environment shader
   types, the old widescreen HUD and embedded Lua.
+- **Ammo counters.** The loader checks the spacing of paired magazine and
+  reserve numbers when their HUD uses high-resolution digits. See the
+  [HUD guide](reading/hud_corrections.md#custom-edition-ammo-counters) for the layout rule.
 - **The score hint.** String 100 of `ui\multiplayer_game_text` is Halo PC's
   `Hold "%s" for score`, which Halo PC fills in with its score key; this
   build copies it as it is (`game_engine.c`, the press-back-for-score
@@ -302,14 +330,32 @@ changed:
 - **Bitmaps.** Every bitmap must pass the game's own `bitmap_verify` and be
   of a kind the texture cache and the swizzling code handle (a format with a
   hardware texture, a compressed flag that agrees with the format,
-  power-of-two sizes unless linear, square cube maps, all its pixels
-  present). Halo PC draws a 2D bitmap of any size, so an uncompressed one
+  power-of-two sizes unless linear or a supported 2D DXT bitmap, square cube
+  maps, all its pixels present). Halo PC draws a 2D bitmap of any size, so an uncompressed one
   whose sides are not powers of two is made linear as the map loads, and
   drawn from its first level (birdcage-plus's 3840 by 64 needler plasma).
   Its pixels are laid out for Halo PC, levels as the tag stores them,
   unswizzled; as they arrive, the game's own
   `rasterizer_xbox_bitmap_rebuild_hardware_format` lays them out as an Xbox
-  cache would (swizzled, cube maps face by face, padded).
+  cache would (swizzled, cube maps face by face, padded). Non-power-of-two
+  DXT1, DXT3 and DXT5 textures retain their packed mip levels; the CE-owned
+  header adapter stores their actual dimensions. Unsupported volumes,
+  swizzled non-power-of-two data and sizes beyond the header are refused.
+  Linear CE pixels are registered with the renderer for normalized sampling;
+  engine-created textures such as the Xbox loading picture keep texel
+  coordinates. Address reuse and unloading clear that registration.
+- **Map-authored menus.** CE event numbers and pause-menu buttons survive
+  conversion. The runtime adapters in `custom_edition_menu_events.inl` and
+  `custom_edition_menu_settings.inl` run only for CE map widgets, excluding
+  generated menus and MCC. An authored Change Settings action keeps its
+  own pause layout instead of adding a duplicate generated Settings button.
+  Settings pages stage replacement rows before deleting old ones. New Game
+  records a draft map path, then snapshots the confirmed variant before
+  ending the match. Only that server can apply it; cancellation, Restart
+  and server disposal clear the relevant pending state. These changes use
+  the existing host map/variant messages and do not change the protocol.
+  `tools/test_custom_edition_ui_regressions.py` exercises these boundaries
+  without retail assets; runtime UI checks are still needed for each layout.
 - **Chicago extra layers.** January's transparent chicago shader draws its
   extra layers in a loop that never advances
   (`rasterizer_xbox_transparent_geometry.c`, marked as a preserved bug). No
@@ -355,7 +401,13 @@ changed:
   so every call and every engine global is found again by name with the
   game's own `hs_find_function_by_name` and `hs_find_global_by_name`
   (`custom_edition_scripts.c`); one this build does not have does nothing
-  and is logged by name (Limits, below). The value types are numbered
+  and is logged by name (Limits, below). Halo PC calls this build's
+  `player_effect_set_max_rumble` `player_effect_set_max_vibrate`, with the
+  same arguments, and a call of it is given this build's function and, in
+  the string data, its name, by which the game finds a map's calls as it
+  loads them (`hs_compile.c`). The compiler keeps each text once, so when a
+  string constant or another name has the same text, the name is not
+  changed and the call does nothing, as before. The value types are numbered
   alike in both builds.
 - **Multiplayer vehicle placement.** This build places a multiplayer game's
   vehicles by type: only the first three of the globals' multiplayer
@@ -493,9 +545,9 @@ file the same as the host's; with `network.map_download` off, or a host with
   but their model parts have its 0x68-byte layout and their shader types its
   numbering, which makes them a check on what the conversion produces.
 
-OpenSauce and Reclaimer are GPL-3.0 and this repository is CC0: no code from
-either was copied. They were read as documentation of the file formats, and
-every layout used was then checked against the sample maps.
+No code from OpenSauce or Reclaimer (both GPL-3.0) was copied: they were
+read as documentation of the file formats, and every layout used was then
+checked against the sample maps.
 
 ### Documented facts (source, checked against the sample maps)
 

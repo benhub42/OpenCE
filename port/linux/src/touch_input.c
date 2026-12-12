@@ -10,6 +10,7 @@ finger down (host_gesture_insets).
 */
 
 #include "touch_input.h"
+#include "keyboard_prompts.h"
 #include "touch_menu.h"
 #include "port_config.h"
 
@@ -29,6 +30,9 @@ void host_touch_bindings(const int *controls);
 void host_touch_cheats_read(int *request);
 void host_touch_cheats_report(int state);
 #endif
+#ifdef HALO_ANDROID
+int host_touch_devices(void);
+#endif
 
 /* the game's (port/linux/game/touch_game.c) */
 int touch_game_cinematic_skippable(void);
@@ -40,6 +44,8 @@ int touch_game_cheats_state(void);
 void touch_game_cheats_set(int bits);
 void touch_game_cheats_act(int actions);
 void touch_game_super_jump_set(int percent);
+/* ... and its skip button during a cinematic (port/linux/game/touch_cinematic.c) */
+int touch_cinematic_tap(float x, float y);
 
 /* the gamepad's buttons (input.h), which the touch controls are named by */
 #define TOUCH_BUTTONS 16
@@ -126,10 +132,12 @@ void touch_input_event(unsigned int type, const SDL_TouchFingerEvent *finger)
 	switch (type)
 	{
 	case SDL_EVENT_FINGER_DOWN:
+		keyboard_prompt_touch();
 		refresh_zones(width, height);
 		touch_menu_down(&menu, finger->fingerID, x, y);
 		break;
 	case SDL_EVENT_FINGER_MOTION:
+		keyboard_prompt_touch();
 		touch_menu_move(&menu, finger->fingerID, x, y);
 		break;
 	case SDL_EVENT_FINGER_UP:
@@ -176,17 +184,53 @@ void touch_input_menu_read(struct platform_ui_pointer *pointer)
 	pointer->touch = TRUE;
 }
 
+/* port/linux/game/network_chat.c: its on-screen keyboard is up, which
+takes the taps outside the menus */
+extern short network_chat_controller(void);
+
+/* the taps for that keyboard since it last took them, and the latest's
+place (0 to 1 of the window) */
+static int chat_taps;
+static float chat_tap_x, chat_tap_y;
+
+int touch_input_chat_taps(float *x, float *y)
+{
+	int taps = chat_taps;
+
+	*x = chat_tap_x;
+	*y = chat_tap_y;
+	chat_taps = 0;
+	return taps;
+}
+
 void touch_input_gamepad(XINPUT_GAMEPAD *pad)
 {
 	/* outside the menus the touchscreen only skips a cinematic that can be
-	skipped: a tap there presses A */
+	skipped (or votes to, in network co-op): a tap there presses A, on its
+	skip button where one shows (touch_cinematic_tap) */
 	if (!menu_active)
 	{
 		struct touch_menu_output output;
+		int width = 0, height = 0;
+		float x = 0.0f, y = 0.0f;
 
 		menu_setup();
 		touch_menu_read(&menu, &output);
-		if (output.clicks && touch_game_cinematic_skippable())
+		/* (the tap's place, 0 to 1 of the window) */
+		if (output.clicks)
+		{
+			platform_video_drawable_size(&width, &height);
+			x = width > 0 ? output.click_x / (float)width : 0.0f;
+			y = height > 0 ? output.click_y / (float)height : 0.0f;
+		}
+		/* (or, while the text chat's on-screen keyboard is up, its keys) */
+		if (output.clicks && (network_chat_controller() == 0))
+		{
+			chat_taps += output.clicks;
+			chat_tap_x = x;
+			chat_tap_y = y;
+		}
+		else if (output.clicks && touch_game_cinematic_skippable() && touch_cinematic_tap(x, y))
 		{
 			skip_polls = TOUCH_PRESS_POLLS;
 			platform_log("touch: A pressed to skip a cinematic");
@@ -213,8 +257,7 @@ enum
 	/* a menu or a cinematic is up: the overlay hides and lets the fingers
 	through to the menus' pointer above */
 	_touch_scene_menus = 1 << 1,
-	/* input.touch_controls: "on" and "off" (none: "auto", shown when the
-	device has a touchscreen and no controller) */
+	/* input.touch_controls: "on" and "off" (neither for "auto") */
 	_touch_scene_on = 1 << 2,
 	_touch_scene_off = 1 << 3,
 	/* input.touch_cheats_button: the overlay shows its floating Cheats
@@ -299,6 +342,24 @@ static void touch_cheats_update(void)
 		(touch_game_cheats_state() & 0xffff));
 }
 
+#ifdef HALO_ANDROID
+/* the overlay's devices (port/android/host/host_touch.c's
+HOST_TOUCH_DEVICE_*) */
+#define TOUCH_DEVICE_TOUCHSCREEN 1
+#define TOUCH_DEVICE_CONTROLLER 2
+
+int touch_input_screen_buttons(void)
+{
+	int devices = host_touch_devices();
+	int setting = touch_controls_setting();
+
+	/* Auto keeps the controller prompts in cinematics and after games. */
+	if (setting == _touch_scene_off || !(devices & TOUCH_DEVICE_TOUCHSCREEN))
+		return FALSE;
+	return setting == _touch_scene_on || !(devices & TOUCH_DEVICE_CONTROLLER);
+}
+#endif
+
 void touch_input_controls(XINPUT_GAMEPAD *pad, int menus)
 {
 	/* SDL's gamepad buttons, in order (SDL_GamepadButton); the first four
@@ -321,9 +382,11 @@ void touch_input_controls(XINPUT_GAMEPAD *pad, int menus)
 	int index;
 
 	/* (the controls show only in a game: not while it starts, at the main
-	menu, in a menu or during a cinematic) */
+	menu, in a menu or during a cinematic; nor while the text chat's
+	on-screen keyboard is up, whose keys the fingers then tap) */
 	host_touch_scene(_touch_scene_known | touch_controls_setting() | touch_cheats_setting() |
-		(menus || !touch_game_playing() || touch_game_cinematic_playing() ? _touch_scene_menus : 0));
+		(menus || !touch_game_playing() || touch_game_cinematic_playing() || (network_chat_controller() == 0) ?
+			_touch_scene_menus : 0));
 	/* (the profile's mapping, for the buttons' names; only when it changes) */
 	touch_game_button_controls(bindings);
 	if (!bindings_known || memcmp(bindings, bindings_sent, sizeof(bindings)))
@@ -334,6 +397,9 @@ void touch_input_controls(XINPUT_GAMEPAD *pad, int menus)
 	}
 	touch_cheats_update();
 	host_touch_read(state);
+	/* Touch retains native prompts while automatic detection is enabled. */
+	for (index = 0; index < 7; index++)
+		if (state[index]) { keyboard_prompt_touch(); break; }
 	/* the stick moves the player through the game's input state, whatever
 	the profile's sticks do (touch_input_move), not as the left stick */
 	move_x = state[0] / 32767.0f;
@@ -392,6 +458,7 @@ void touch_input_look(float scale, float *yaw, float *pitch, float *gyro_yaw, fl
 	float delta[4];
 
 	host_touch_look_read(delta);
+	if (delta[0] || delta[1]) keyboard_prompt_touch();
 	*yaw -= delta[0] * scale;
 	*pitch -= delta[1] * scale;
 	*gyro_yaw -= delta[2] * scale;
