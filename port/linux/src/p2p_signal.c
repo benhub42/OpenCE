@@ -112,8 +112,6 @@ enum
 	MAXIMUM_LISTING_SIZE = 320,
 	/* the publishes awaiting acknowledgement on a broker */
 	MAXIMUM_IN_FLIGHT = 4,
-	/* the topics a broker is subscribed to (_topic_*) */
-	NUMBER_OF_TOPICS = 5,
 	/* a broker's publishes: at most PUBLISH_BURST at once, one more each
 	PUBLISH_INTERVAL milliseconds (EMQX drops a connection's publishes past
 	about 10 a second, without a word) */
@@ -174,10 +172,14 @@ enum
 {
 	_topic_host,
 	_topic_join,
-	/* the server browser's (p2p_lobby.c): the own slot, queries, all slots */
+	/* the server browser's (p2p_lobby.c): the own slot, queries, all slots,
+	and each probe's answers (p2p_signal_probe) */
 	_topic_own_slot,
 	_topic_query,
 	_topic_slots,
+	_topic_probe,
+	/* the topics a broker is subscribed to */
+	NUMBER_OF_TOPICS = _topic_probe + P2P_MAXIMUM_PROBES,
 };
 
 /* MQTT 5's properties */
@@ -197,7 +199,16 @@ enum
 	/* 3: a JOIN proves its key before the host makes a session; 4: both
 	messages say the machine's WebRTC (p2p_webrtc.c), so browsers join */
 	MESSAGE_VERSION = 4,
+	/* the IPv4 addresses a message holds: an older build takes no more */
+	MAXIMUM_MESSAGE_ADDRESSES = 4,
 };
+
+/* an IPv6 address a native build offers, in place of one of the mDNS names
+a browser offers ("ip6-", its 16 bytes in hexadecimal, ".local"): a native
+build's names were never used, so an older build reads it and leaves it,
+and the messages and network version stay as they were */
+#define IPV6_NAME_PREFIX "ip6-"
+#define IPV6_NAME_SUFFIX ".local"
 
 struct broker
 {
@@ -307,6 +318,16 @@ struct budget
 	unsigned long time;
 };
 
+/* a public game's host asked only to time the tunnel to it
+(p2p_signal_probe): a request of its listing's token, whose answers come
+sealed with its key to its topic */
+struct probe
+{
+	struct join join;
+	unsigned char key[P2P_SHA256_SIZE];
+	char topic[TOPIC_SIZE];
+};
+
 struct used_request
 {
 	/* the joiner's identifier and nonce */
@@ -362,6 +383,9 @@ static struct
 	unsigned char join_token[P2P_TOKEN_SIZE];
 	unsigned char join_key[P2P_SHA256_SIZE];
 	char join_topic[TOPIC_SIZE];
+
+	/* the server browser's probes (p2p_signal_probe) */
+	struct probe probes[P2P_MAXIMUM_PROBES];
 } signalling;
 
 static int elapsed(unsigned long since, unsigned long time)
@@ -659,7 +683,9 @@ static int broker_publish_listing(struct broker *broker, const unsigned char *pa
 	if (size)
 		memcpy(broker->in_flight[free_index].payload, payload, (size_t)size);
 	broker_publish_slot(broker, broker->in_flight[free_index].identifier, payload, size, 0);
-	return 1;
+	/* (not sent if the send closed the broker: published again once it is
+	connected, as its will cleared the slot) */
+	return broker->state == _broker_ready;
 }
 
 /* whether the broker carries the server browser: retained messages and
@@ -683,6 +709,8 @@ static void broker_sync_topics(struct broker *broker)
 	wanted[_topic_own_slot] = lobby && signalling.lobby_listed ? signalling.own_slot : "";
 	wanted[_topic_query] = lobby && signalling.lobby_listed ? P2P_LOBBY_QUERY_TOPIC : "";
 	wanted[_topic_slots] = lobby && signalling.lobby_browsing ? P2P_LOBBY_SLOT_PREFIX "+" : "";
+	for (index = 0; index < P2P_MAXIMUM_PROBES; index++)
+		wanted[_topic_probe + index] = signalling.probes[index].join.active ? signalling.probes[index].topic : "";
 	for (index = 0; index < NUMBER_OF_TOPICS; index++)
 	{
 		char *had = broker->topics[index];
@@ -693,6 +721,10 @@ static void broker_sync_topics(struct broker *broker)
 			broker_topic(broker, had, 0, 0);
 		if (wanted[index][0])
 			broker_topic(broker, wanted[index], 1, index == _topic_own_slot);
+		/* (a send that failed closed the broker, which forgot its topics:
+		they are asked for again once it is ready again) */
+		if (broker->state != _broker_ready)
+			return;
 		/* (once subscribed to the slots, the hosts are asked to publish:
 		retained copies come at once, but may be old) */
 		if (index == _topic_slots && wanted[index][0])
@@ -756,6 +788,9 @@ static void broker_update_lobby(struct broker *broker)
 		posix_random_bytes(nonce, sizeof(nonce));
 		broker_publish(broker, P2P_LOBBY_QUERY_TOPIC, nonce, sizeof(nonce));
 		broker->query_pending = 0;
+		/* (a send that overflows the buffer closes the broker) */
+		if (broker->state == _broker_ready)
+			p2p_lobby_query_sent();
 	}
 }
 
@@ -833,26 +868,46 @@ static void broker_connect(struct broker *broker)
 /* ---------- addresses */
 
 /* this machine's addresses and its WebRTC (p2p_webrtc_describe), for a
-message to the machine with that identifier: the count of addresses, each
-address and port, then the WebRTC's kind and, unless none, the certificate's
-hash, the ICE username fragment and password, each after its length, and
-the count of mDNS names, each after its length and before its port; returns
-the bytes written */
+message to the machine with that identifier: the count of IPv4 addresses
+(MAXIMUM_MESSAGE_ADDRESSES at most), each address and port, then the
+WebRTC's kind and, unless none, the certificate's hash, the ICE username
+fragment and password, each after its length, and the count of mDNS names,
+each after its length and before its port. A native build's IPv6 addresses
+go as names (IPV6_NAME_PREFIX), which needs a WebRTC kind: one without its
+certificate offers none. Returns the bytes written */
 static int put_addresses(unsigned char *message, const unsigned char *identifier, int proven)
 {
 	struct p2p_candidate candidates[P2P_MAXIMUM_CANDIDATES];
 	struct p2p_webrtc webrtc;
 	int count = p2p_webrtc_describe(identifier, proven, &webrtc, candidates, P2P_MAXIMUM_CANDIDATES);
+	int ipv4_count = 0;
 	int size;
 	int index;
 
-	message[0] = (unsigned char)count;
+	size = 1;
 	for (index = 0; index < count; index++)
 	{
-		memcpy(message + 1 + index * 6, &candidates[index].address, 4);
-		memcpy(message + 1 + index * 6 + 4, &candidates[index].port, 2);
+		if (candidates[index].ipv6)
+		{
+			if (webrtc.kind == _p2p_webrtc_native && webrtc.name_count < P2P_MAXIMUM_WEBRTC_NAMES)
+			{
+				char hex[2 * 16 + 1];
+
+				p2p_hex(candidates[index].address6, 16, hex);
+				snprintf(webrtc.names[webrtc.name_count], P2P_WEBRTC_NAME_SIZE, "%s%s%s", IPV6_NAME_PREFIX, hex,
+					IPV6_NAME_SUFFIX);
+				webrtc.name_ports[webrtc.name_count++] = candidates[index].port;
+			}
+			continue;
+		}
+		if (ipv4_count == MAXIMUM_MESSAGE_ADDRESSES)
+			continue;
+		memcpy(message + size, &candidates[index].address, 4);
+		memcpy(message + size + 4, &candidates[index].port, 2);
+		size += 6;
+		ipv4_count++;
 	}
-	size = 1 + count * 6;
+	message[0] = (unsigned char)ipv4_count;
 	message[size++] = (unsigned char)webrtc.kind;
 	if (webrtc.kind == _p2p_webrtc_none)
 		return size;
@@ -916,26 +971,57 @@ static int get_ice_text(const unsigned char *message, int size, int *offset, int
 	return 1;
 }
 
-/* the reverse: the bytes read, or -1 if they are not made so */
+/* the IPv6 address a name of IPV6_NAME_PREFIX holds (put_addresses), into
+address (16 bytes); 0 if it holds none */
+static int ipv6_from_name(const char *name, unsigned char *address)
+{
+	int prefix = (int)strlen(IPV6_NAME_PREFIX);
+	int index;
+
+	if ((int)strlen(name) != prefix + 2 * 16 + (int)strlen(IPV6_NAME_SUFFIX) ||
+		strncmp(name, IPV6_NAME_PREFIX, (size_t)prefix) || strcmp(name + prefix + 2 * 16, IPV6_NAME_SUFFIX))
+	{
+		return 0;
+	}
+	for (index = 0; index < 2 * 16; index++)
+	{
+		char digit = name[prefix + index];
+		int value = digit >= '0' && digit <= '9' ? digit - '0' : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10 : -1;
+
+		if (value < 0)
+			return 0;
+		if (index & 1)
+			address[index / 2] = (unsigned char)(address[index / 2] | value);
+		else
+			address[index / 2] = (unsigned char)(value << 4);
+	}
+	return 1;
+}
+
+/* the reverse: the bytes read, or -1 if they are not made so. A native
+build's IPv6 addresses (its names) come after its IPv4 ones in candidates,
+and are not left among its names */
 static int get_addresses(const unsigned char *message, int size, struct p2p_candidate *candidates, int *count,
 	struct p2p_webrtc *webrtc)
 {
 	int offset;
 	int index;
+	int kept;
 
 	memset(webrtc, 0, sizeof(*webrtc));
 	if (size < 2)
 		return -1;
 	*count = message[0];
-	if (*count > P2P_MAXIMUM_CANDIDATES || size < 2 + *count * 6)
+	if (*count > MAXIMUM_MESSAGE_ADDRESSES || size < 2 + *count * 6)
 		return -1;
 	for (index = 0; index < *count; index++)
 	{
 		unsigned int address;
+		unsigned short port;
 
 		memcpy(&address, message + 1 + index * 6, 4);
-		candidates[index].address = address;
-		memcpy(&candidates[index].port, message + 1 + index * 6 + 4, 2);
+		memcpy(&port, message + 1 + index * 6 + 4, 2);
+		p2p_candidate_ipv4(&candidates[index], address, port);
 	}
 	offset = 1 + *count * 6;
 	webrtc->kind = message[offset++];
@@ -973,6 +1059,25 @@ static int get_addresses(const unsigned char *message, int size, struct p2p_cand
 		if (!webrtc_name_valid(webrtc->names[index]) || !webrtc->name_ports[index])
 			return -1;
 	}
+	/* (a browser's names stay names: they are its own) */
+	for (index = 0, kept = 0; index < webrtc->name_count; index++)
+	{
+		unsigned char address[16];
+
+		if (webrtc->kind == _p2p_webrtc_native && ipv6_from_name(webrtc->names[index], address))
+		{
+			if (*count < P2P_MAXIMUM_CANDIDATES)
+				p2p_candidate_ipv6(&candidates[(*count)++], address, webrtc->name_ports[index]);
+			continue;
+		}
+		if (kept != index)
+		{
+			memcpy(webrtc->names[kept], webrtc->names[index], P2P_WEBRTC_NAME_SIZE);
+			webrtc->name_ports[kept] = webrtc->name_ports[index];
+		}
+		kept++;
+	}
+	webrtc->name_count = kept;
 	return offset;
 }
 
@@ -1066,8 +1171,22 @@ static int host_nonce_current(const unsigned char *public_key, const unsigned ch
 
 /* ---------- the messages */
 
+/* the probe a request is, or NULL (one of the joins) */
+static struct probe *join_probe(struct join *join)
+{
+	int index;
+
+	for (index = 0; index < P2P_MAXIMUM_PROBES; index++)
+	{
+		if (join == &signalling.probes[index].join)
+			return &signalling.probes[index];
+	}
+	return NULL;
+}
+
 static void send_join(struct join *join)
 {
+	struct probe const *probe = join_probe(join);
 	unsigned char message[MAXIMUM_MESSAGE_SIZE];
 	unsigned char sealed[MAXIMUM_MESSAGE_SIZE + P2P_SEAL_OVERHEAD];
 	int size = 0;
@@ -1088,7 +1207,7 @@ static void send_join(struct join *join)
 		message_tag(join->base, "join", message, size, message + size);
 		size += TAG_SIZE;
 	}
-	size = p2p_seal(signalling.join_key, message, size, sealed);
+	size = p2p_seal(probe ? probe->key : signalling.join_key, message, size, sealed);
 	publish_everywhere(join->host_topic, sealed, size);
 	join->sent_time = p2p_now();
 }
@@ -1106,14 +1225,14 @@ static int joins_active(void)
 	return 0;
 }
 
-/* starts a request to the machine whose key has this hash, with a new
-nonce (the host makes one session of a request) */
-static void join_start(struct join *join, const unsigned char *host_hash)
+/* starts a request to the machine whose key has this hash, holding this
+token, with a new nonce (the host makes one session of a request) */
+static void join_start(struct join *join, const unsigned char *host_hash, const unsigned char *token)
 {
 	memset(join, 0, sizeof(*join));
 	memcpy(join->host_hash, host_hash, P2P_KEY_HASH_SIZE);
 	p2p_identifier_from_hash(host_hash, join->host);
-	make_topic(signalling.join_token, "host", join->host, join->host_topic);
+	make_topic(token, "host", join->host, join->host_topic);
 	posix_random_bytes(join->nonce, NONCE_SIZE);
 	join->nonce_time = p2p_now();
 	join->active = 1;
@@ -1373,10 +1492,13 @@ static void accept_received(const unsigned char *message, int size)
 	if (size < fixed + 1 + TAG_SIZE)
 		return;
 	/* (the request it answers: by its nonce) */
-	for (index = 0; index < MAXIMUM_JOINS && !join; index++)
+	for (index = 0; index < MAXIMUM_JOINS + P2P_MAXIMUM_PROBES && !join; index++)
 	{
-		if (signalling.joins[index].active && !memcmp(nonce, signalling.joins[index].nonce, NONCE_SIZE))
-			join = &signalling.joins[index];
+		struct join *asked = index < MAXIMUM_JOINS ? &signalling.joins[index] :
+			&signalling.probes[index - MAXIMUM_JOINS].join;
+
+		if (asked->active && !memcmp(nonce, asked->nonce, NONCE_SIZE))
+			join = asked;
 	}
 	if (!join)
 		return;
@@ -1409,7 +1531,8 @@ static void accept_received(const unsigned char *message, int size)
 	}
 	session_secret(join->base, nonce, host_nonce, secret);
 	if (!p2p_peer_offered(join->host, host_public, secret, candidates, count, &webrtc,
-		join == &signalling.joins[0] ? _p2p_offered_host : _p2p_offered_player) || join->answered)
+		join_probe(join) ? _p2p_offered_probe : join == &signalling.joins[0] ? _p2p_offered_host :
+		_p2p_offered_player) || join->answered)
 	{
 		return;
 	}
@@ -1448,6 +1571,22 @@ static void publish_received(struct broker *broker, const char *topic, const uns
 		message_size = p2p_open(signalling.join_key, payload, size, message);
 		if (message_size >= 2 && message[0] == _message_accept && message[1] == MESSAGE_VERSION)
 			accept_received(message, message_size);
+	}
+	else
+	{
+		int index;
+
+		for (index = 0; index < P2P_MAXIMUM_PROBES; index++)
+		{
+			struct probe const *probe = &signalling.probes[index];
+
+			if (!probe->join.active || strcmp(topic, probe->topic))
+				continue;
+			message_size = p2p_open(probe->key, payload, size, message);
+			if (message_size >= 2 && message[0] == _message_accept && message[1] == MESSAGE_VERSION)
+				accept_received(message, message_size);
+			break;
+		}
 	}
 }
 
@@ -1699,10 +1838,15 @@ static void broker_readable(struct broker *broker)
 
 /* ---------- p2p.c's side */
 
+/* port/assets/network/brokers.txt's brokers, for a game with no such file
+beside its config.toml (one run from somewhere the builds did not put it).
+Keep it the same as that file (test_linux_port.py checks) */
+#define DEFAULT_BROKERS "opence.milenko.org:1883,broker.emqx.io:1883,broker.hivemq.com:1883,test.mosquitto.org:1883"
+
 /* the brokers in network.brokers_file (beside config.toml, unless a full
 path: port/assets/network/brokers.txt, which the builds put there), one on
 each line, "#" starting a comment, into text: host:port entries separated by
-commas; empty if the file cannot be read */
+commas; DEFAULT_BROKERS if the file cannot be read */
 static void brokers_list(char *text, size_t size)
 {
 	const char *name = config_string("network.brokers_file");
@@ -1735,7 +1879,9 @@ static void brokers_list(char *text, size_t size)
 	file = config_file_read(path, &file_size);
 	if (!file)
 	{
-		platform_log("Internet play: the brokers' file %s cannot be read (network.brokers_file)", path);
+		platform_log("Internet play: the brokers' file %s cannot be read (network.brokers_file); "
+			"using the game's own list", path);
+		snprintf(text, size, "%s", DEFAULT_BROKERS);
 		return;
 	}
 	for (index = 0; index < file_size && length + 1 < size; index++)
@@ -1889,9 +2035,10 @@ void p2p_signal_update(const int *read, int read_count, const int *write, int wr
 		}
 		broker_update_lobby(broker);
 	}
-	for (index = 0; index < MAXIMUM_JOINS; index++)
+	for (index = 0; index < MAXIMUM_JOINS + P2P_MAXIMUM_PROBES; index++)
 	{
-		struct join *join = &signalling.joins[index];
+		struct join *join = index < MAXIMUM_JOINS ? &signalling.joins[index] :
+			&signalling.probes[index - MAXIMUM_JOINS].join;
 
 		if (!join->active)
 			continue;
@@ -1979,7 +2126,7 @@ void p2p_signal_join(const unsigned char *host_hash, const unsigned char *token)
 	/* (new each time: the host makes one session of a request; a browser's
 	connection for the last goes, unless a session took it up) */
 	p2p_webrtc_new_request();
-	join_start(&signalling.joins[0], host_hash);
+	join_start(&signalling.joins[0], host_hash, token);
 }
 
 void p2p_signal_stop_joining(void)
@@ -2015,7 +2162,7 @@ int p2p_signal_join_player(const unsigned char *player_hash, const unsigned char
 		for (index = 1; index < MAXIMUM_JOINS; index++)
 			signalling.joins[index].active = 0;
 	}
-	join_start(free_join, player_hash);
+	join_start(free_join, player_hash, token);
 	return 1;
 }
 
@@ -2028,6 +2175,40 @@ void p2p_signal_stop_joining_player(const unsigned char *identifier)
 		if (signalling.joins[index].active && !memcmp(signalling.joins[index].host, identifier, P2P_IDENTIFIER_SIZE))
 		{
 			signalling.joins[index].active = 0;
+			sync_all_topics();
+		}
+	}
+}
+
+int p2p_signal_probe(const unsigned char *host_hash, const unsigned char *token)
+{
+	int index;
+
+	for (index = 0; index < P2P_MAXIMUM_PROBES; index++)
+	{
+		struct probe *probe = &signalling.probes[index];
+
+		if (probe->join.active)
+			continue;
+		derive(token, "seal", NULL, probe->key);
+		make_topic(token, "joiner", p2p_identifier(), probe->topic);
+		join_start(&probe->join, host_hash, token);
+		return 1;
+	}
+	return 0;
+}
+
+void p2p_signal_stop_probe(const unsigned char *identifier)
+{
+	int index;
+
+	for (index = 0; index < P2P_MAXIMUM_PROBES; index++)
+	{
+		struct join *join = &signalling.probes[index].join;
+
+		if (join->active && !memcmp(join->host, identifier, P2P_IDENTIFIER_SIZE))
+		{
+			join->active = 0;
 			sync_all_topics();
 		}
 	}
@@ -2057,16 +2238,21 @@ void p2p_signal_lobby_publish(const unsigned char *listing, int size, int closin
 	}
 }
 
-void p2p_signal_lobby_query(void)
+int p2p_signal_lobby_query(void)
 {
+	int asked = 0;
 	int index;
 
 	for (index = 0; index < signalling.broker_count; index++)
 	{
 		if (signalling.brokers[index].topics[_topic_slots][0])
+		{
 			signalling.brokers[index].query_pending = 1;
+			asked = 1;
+		}
 		broker_update_lobby(&signalling.brokers[index]);
 	}
+	return asked;
 }
 
 void p2p_signal_lobby_quit(void)

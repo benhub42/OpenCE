@@ -19,6 +19,9 @@ matched case-insensitively, like the Xbox's FATX volumes.
 #include "platform.h"
 #include "posix.h"
 #include "port_config.h"
+#include "server_mode.h"
+#include "steam_workshop.h"
+#include "mcc_local_package.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -112,7 +115,10 @@ const char *platform_data_root(void)
 				}
 			}
 #if !defined(HALO_ANDROID) && !defined(HALO_WEB)
-			if (!has_maps(root) && executable_directory[0] && platform_offer_game_data(executable_directory) &&
+			/* (a dedicated server asks nobody: it says what is missing and
+			stops, server_mode.c) */
+			if (!has_maps(root) && executable_directory[0] && !halo_server_mode() &&
+				platform_offer_game_data(executable_directory) &&
 				has_maps(executable_directory))
 			{
 				snprintf(root, sizeof(root), "%s", executable_directory);
@@ -204,6 +210,107 @@ const char *platform_custom_edition_root(void)
 	return root;
 }
 
+/* whether the first length characters of a and b match, ignoring case
+(the Windows build has no strings.h); a shorter string matches only up to
+its end, which must come at the same place in both */
+static BOOL names_match(const char *a, const char *b, unsigned long length)
+{
+	unsigned long index;
+
+	for (index = 0; index < length; index++)
+	{
+		if (tolower((unsigned char)a[index]) != tolower((unsigned char)b[index]))
+			return FALSE;
+		if (!a[index])
+			return TRUE;
+	}
+	return TRUE;
+}
+
+/* mcc_maps\<Workshop item id>\... where the data root has no such package folder: the item's maps folder in the
+player's Steam library (steam_workshop.h). The rest of the path after the id in rest */
+static int translate_workshop(const char *cursor, char *resolved, unsigned long size, const char **rest)
+{
+	char id[STEAM_WORKSHOP_ID_SIZE], package[1024], data_folder[1100], local_name[256];
+	unsigned long length = 0;
+
+	while (*cursor == '\\' || *cursor == '/')
+		cursor++;
+	/* MCC-owned local layout resolution is independent of Steam discovery. */
+	if (mcc_local_package_path(cursor, platform_data_root(), resolved, size))
+	{
+		*rest = cursor + strlen(cursor);
+		return 1;
+	}
+	if (!names_match(cursor, "mcc_maps", 8) || (cursor[8] != '\\' && cursor[8] != '/'))
+		return 0;
+	cursor += 9;
+	/* MCC-owned resource discovery also serves the virtual fopen path. */
+	if (steam_workshop_resource_path(cursor, platform_data_root(), resolved, size))
+	{
+		*rest = cursor + strlen(cursor);
+		return 1;
+	}
+	while (cursor[length] >= '0' && cursor[length] <= '9' && length + 1 < sizeof(id))
+	{
+		id[length] = cursor[length];
+		length++;
+	}
+	id[length] = 0;
+	if (!length || (cursor[length] && cursor[length] != '\\' && cursor[length] != '/'))
+		return 0;
+	/* a package folder of that name in the data root wins */
+	if (posix_find_entry_case_insensitive(platform_data_root(), "mcc_maps", local_name, sizeof(local_name)))
+	{
+		snprintf(data_folder, sizeof(data_folder), "%s/%s", platform_data_root(), local_name);
+		if (posix_find_entry_case_insensitive(data_folder, id, local_name, sizeof(local_name)))
+			return 0;
+	}
+	if (!steam_workshop_package_folder(id, package, sizeof(package)) ||
+		strlen(package) >= size)
+		return 0;
+	snprintf(resolved, size, "%s", package);
+	trim_separators(resolved);
+	*rest = cursor + length;
+	return 1;
+}
+
+/* the data root's files and folders kept elsewhere when the settings say
+(paths.logs, paths.custom_maps): a read-only data root, a dedicated
+server's maps mounted so. The rest of the path after them in rest */
+static int translate_elsewhere(const char *cursor, char *resolved, unsigned long size, const char **rest)
+{
+	static const char *const logs[] = { "debug.txt", "bans.txt", "cheaters.txt" };
+	const char *logs_folder = config_string("paths.logs");
+	const char *custom_maps = config_string("paths.custom_maps");
+	unsigned long index;
+
+	while (*cursor == '\\' || *cursor == '/')
+		cursor++;
+	if (translate_workshop(cursor, resolved, size, rest))
+		return 1;
+	for (index = 0; logs_folder[0] && index < sizeof(logs) / sizeof(logs[0]); index++)
+	{
+		if (names_match(cursor, logs[index], strlen(logs[index]) + 1))
+		{
+			make_directories(logs_folder);
+			snprintf(resolved, size, "%s", logs_folder);
+			trim_separators(resolved);
+			*rest = cursor;
+			return 1;
+		}
+	}
+	if (custom_maps[0] && names_match(cursor, "custom_maps", 11) && (!cursor[11] || cursor[11] == '\\' ||
+		cursor[11] == '/'))
+	{
+		snprintf(resolved, size, "%s", custom_maps);
+		trim_separators(resolved);
+		*rest = cursor + 11;
+		return 1;
+	}
+	return 0;
+}
+
 void platform_translate_path(const char *xbox_path, char *host_path, unsigned long host_path_size)
 {
 	char resolved[1024];
@@ -219,6 +326,10 @@ void platform_translate_path(const char *xbox_path, char *host_path, unsigned lo
 		{
 			snprintf(resolved, sizeof(resolved), "%s", platform_custom_edition_root());
 		}
+		else if (drive == 'd' && translate_elsewhere(cursor + 2, resolved, sizeof(resolved), &cursor))
+		{
+			cursor -= 2;
+		}
 		else if (drive != 'd')
 		{
 			struct posix_file_information information;
@@ -229,6 +340,11 @@ void platform_translate_path(const char *xbox_path, char *host_path, unsigned lo
 				posix_make_directory(resolved);
 		}
 		cursor += 2;
+	}
+	else
+	{
+		/* (a path without a drive, as the package resources are named) */
+		translate_workshop(cursor, resolved, sizeof(resolved), &cursor);
 	}
 
 	while (*cursor)
@@ -266,6 +382,118 @@ void platform_translate_path(const char *xbox_path, char *host_path, unsigned lo
 		snprintf(resolved + length, sizeof(resolved) - length, "/%s", on_disk);
 	}
 	snprintf(host_path, host_path_size, "%s", resolved);
+}
+
+/* ---------- the maps folder's maps */
+
+enum
+{
+	/* a cache file's header: 'head' and its version */
+	MAP_HEADER_SIGNATURE = 0x68656164,
+	/* (Halo PC's: retail's, and Custom Edition's) */
+	HALO_PC_MAP_VERSION = 7,
+	CUSTOM_EDITION_MAP_VERSION = 609,
+};
+
+/* a map file's cache version, by its header; 0 if it is not a cache file */
+static long map_file_version(const char *path)
+{
+	unsigned char header[8];
+	FILE *file = fopen(path, "rb");
+	long version = 0;
+
+	if (!file)
+		return 0;
+	if (fread(header, 1, sizeof(header), file) == sizeof(header) &&
+		(header[0] | header[1] << 8 | header[2] << 16 | (unsigned long)header[3] << 24) == MAP_HEADER_SIGNATURE)
+	{
+		version = (long)(header[4] | header[5] << 8 | header[6] << 16 | (unsigned long)header[7] << 24);
+	}
+	fclose(file);
+	return version;
+}
+
+static BOOL map_version_is_pc(long version)
+{
+	return version == HALO_PC_MAP_VERSION || version == CUSTOM_EDITION_MAP_VERSION;
+}
+
+static BOOL name_ends_with(const char *name, const char *ending)
+{
+	size_t length = strlen(name);
+	size_t ending_length = strlen(ending);
+	size_t index;
+
+	if (length < ending_length)
+		return FALSE;
+	for (index = 0; index < ending_length; index++)
+	{
+		if (tolower((unsigned char)name[length - ending_length + index]) != tolower((unsigned char)ending[index]))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* the Halo PC maps in the maps folder, which play only from custom_maps:
+how many, and the first PLATFORM_MAPS_FOLDER_NAMED's names */
+static long pc_maps_in_maps(char *names, unsigned long names_size)
+{
+	char folder[1024];
+	char name[256];
+	long count = 0;
+	void *directory;
+
+	platform_translate_path("d:\\maps", folder, sizeof(folder));
+	directory = posix_directory_open(folder);
+	if (!directory)
+		return 0;
+	while (posix_directory_next(directory, name, sizeof(name)))
+	{
+		char path[1300];
+
+		if (!name_ends_with(name, ".map"))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", folder, name);
+		if (!map_version_is_pc(map_file_version(path)))
+			continue;
+		if (count < PLATFORM_MAPS_FOLDER_NAMED)
+		{
+			size_t length = strlen(names);
+
+			snprintf(names + length, names_size - length, "%s%s", length ? ", " : "", name);
+		}
+		count++;
+	}
+	posix_directory_close(directory);
+	return count;
+}
+
+void platform_maps_folder_check(struct platform_maps_folder *maps)
+{
+	const char *root = platform_data_root();
+	char path[1024];
+
+	memset(maps, 0, sizeof(*maps));
+	/* the data root as the player finds it (whole: Windows' is the
+	executable's folder's, or paths.data's) */
+#ifndef _WIN32
+	if (root[0] != '/' && getcwd(maps->root, sizeof(maps->root)))
+	{
+		size_t length = strlen(maps->root);
+
+		if (strcmp(root, "."))
+			snprintf(maps->root + length, sizeof(maps->root) - length, "/%s", root);
+	}
+	else
+#endif
+	{
+		snprintf(maps->root, sizeof(maps->root), "%s", root);
+	}
+	platform_translate_path("d:\\maps\\ui.map", path, sizeof(path));
+	maps->ui_version = map_file_version(path);
+	maps->state = map_version_is_pc(maps->ui_version) ? _maps_folder_halo_pc :
+		!maps->ui_version ? _maps_folder_no_ui : _maps_folder_xbox;
+	maps->stray_pc_maps = pc_maps_in_maps(maps->stray_names, sizeof(maps->stray_names));
 }
 
 /* ---------- file handles */

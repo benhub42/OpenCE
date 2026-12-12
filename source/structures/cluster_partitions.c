@@ -94,6 +94,9 @@ static long *cluster_partition_get_first_reference(
 	short cluster_index);
 static void cluster_partition_port_forget(
 	struct cluster_partition *partition);
+static void cluster_partition_port_cluster_changed(
+	struct cluster_partition *partition,
+	short cluster_index);
 static long cluster_partition_port_add(
 	struct data_array *array,
 	long *first_reference_index,
@@ -118,6 +121,17 @@ static short cluster_partitions_port_count;
 /* port: the list of a cluster index that fits no cluster's
 (cluster_partition_get_first_reference) */
 static long cluster_partition_port_no_cluster_first_reference;
+/* port: the full reference lists of this map (reference_list_port_full),
+with how many times each was full again */
+enum
+{
+	MAXIMUM_PORT_FULL_REFERENCE_LISTS = 8,
+};
+static struct
+{
+	struct data_array *array;
+	unsigned long suppressed_count;
+} reference_lists_port_full[MAXIMUM_PORT_FULL_REFERENCE_LISTS];
 
 /* ---------- public code */
 
@@ -218,6 +232,9 @@ void cluster_partition_new(
 		__FILE__, __LINE__);
 	partition->port_cluster_data_references = debug_malloc(HALO_PORT_MAXIMUM_CLUSTER_REFERENCES * sizeof(long), FALSE,
 		__FILE__, __LINE__);
+	/* port: each cluster's list's changes (cluster_partition_port_cluster_changes) */
+	partition->port_cluster_modification_counts = debug_malloc(
+		MAXIMUM_CLUSTERS_PER_STRUCTURE * sizeof(*partition->port_cluster_modification_counts), TRUE, __FILE__, __LINE__);
 	cluster_partition_port_forget(partition);
 	if (cluster_partitions_port_count < MAXIMUM_PORT_CLUSTER_PARTITIONS)
 		cluster_partitions_port[cluster_partitions_port_count++] = partition;
@@ -235,6 +252,9 @@ void cluster_partition_make_valid(
 	data_make_valid(partition->cluster_reference_data);
 	data_make_valid(partition->data_reference_data);
 	cluster_partition_port_forget(partition);
+	/* port: the new map's lists warn again when full */
+	reference_list_port_report(partition->cluster_reference_data);
+	reference_list_port_report(partition->data_reference_data);
 
 	return;
 }
@@ -242,6 +262,10 @@ void cluster_partition_make_valid(
 void cluster_partition_make_invalid(
 	struct cluster_partition *partition)
 {
+	/* port: how many times the map's lists were full past the first */
+	reference_list_port_report(partition->cluster_reference_data);
+	reference_list_port_report(partition->data_reference_data);
+
 	if (partition->cluster_reference_data->valid)
 		data_make_invalid(partition->cluster_reference_data);
 
@@ -295,6 +319,57 @@ void cluster_partitions_port_forget(
 
 	for (index = 0; index < cluster_partitions_port_count; index++)
 		cluster_partition_port_forget(cluster_partitions_port[index]);
+}
+
+/* port: A full reference list said so each time a reference did not fit:
+on a map whose lights fill the light partition's lists, every light joining
+its clusters each tick, thousands of lines a second in debug.txt (gigabytes
+a day on a game left running). It says so the first time a map; the times
+after are counted, and told when the map's lists are let go or made anew
+(reference_list_port_report). What fits and what does not is as before. */
+void reference_list_port_full(
+	struct data_array *array)
+{
+	short index;
+	short free_index = NONE;
+
+	for (index = 0; index < MAXIMUM_PORT_FULL_REFERENCE_LISTS; index++)
+	{
+		if (reference_lists_port_full[index].array == array)
+		{
+			reference_lists_port_full[index].suppressed_count++;
+			return;
+		}
+		if (!reference_lists_port_full[index].array && free_index == NONE)
+			free_index = index;
+	}
+	if (free_index != NONE)
+	{
+		reference_lists_port_full[free_index].array = array;
+		reference_lists_port_full[free_index].suppressed_count = 0;
+	}
+	error(_error_silent, "WARNING: maximum %ss per map (%d) exceeded.%s", array->name, array->maximum_count,
+		free_index != NONE ? " (once a map: the rest are counted)" : "");
+}
+
+void reference_list_port_report(
+	struct data_array *array)
+{
+	short index;
+
+	for (index = 0; index < MAXIMUM_PORT_FULL_REFERENCE_LISTS; index++)
+	{
+		if (array && reference_lists_port_full[index].array == array)
+		{
+			if (reference_lists_port_full[index].suppressed_count)
+			{
+				error(_error_silent, "WARNING: maximum %ss per map (%d) exceeded %lu more times.", array->name,
+					array->maximum_count, reference_lists_port_full[index].suppressed_count);
+			}
+			reference_lists_port_full[index].array = NULL;
+			reference_lists_port_full[index].suppressed_count = 0;
+		}
+	}
 }
 
 long cluster_partition_get_next_datum(
@@ -368,6 +443,7 @@ void cluster_partition_reconnect(
 			partition->port_previous_references);
 
 		partition->port_modification_count++;
+		cluster_partition_port_cluster_changed(partition, cluster_index);
 		if (cluster_reference_index != NONE && partition->port_cluster_data_references)
 		{
 			partition->port_cluster_data_references[DATUM_INDEX_TO_ABSOLUTE_INDEX(cluster_reference_index)] =
@@ -395,6 +471,7 @@ void cluster_partition_disconnect(
 			partition->port_cluster_data_references[DATUM_INDEX_TO_ABSOLUTE_INDEX(cluster_reference_index)] : NONE;
 
 		datum_delete(partition->cluster_reference_data, cluster_reference_index);
+		cluster_partition_port_cluster_changed(partition, cluster_index);
 
 		/* port: reference_list_remove's, starting where the reference was
 		put */
@@ -435,10 +512,30 @@ every reference in the same place. The places are not in the game state, so
 they are forgotten when it is loaded (cluster_partitions_port_forget) or a
 new map makes the lists anew. */
 
+static void cluster_partition_port_cluster_changed(
+	struct cluster_partition *partition,
+	short cluster_index)
+{
+	if (partition->port_cluster_modification_counts && cluster_index >= 0 && cluster_index < MAXIMUM_CLUSTERS_PER_STRUCTURE)
+		partition->port_cluster_modification_counts[cluster_index]++;
+}
+
+unsigned long cluster_partition_port_cluster_changes(
+	struct cluster_partition const *partition,
+	short cluster_index)
+{
+	return partition->port_cluster_modification_counts && cluster_index >= 0 && cluster_index < MAXIMUM_CLUSTERS_PER_STRUCTURE ?
+		partition->port_cluster_modification_counts[cluster_index] : 0;
+}
+
 static void cluster_partition_port_forget(
 	struct cluster_partition *partition)
 {
+	short cluster_index;
+
 	partition->port_modification_count++;
+	for (cluster_index = 0; cluster_index < MAXIMUM_CLUSTERS_PER_STRUCTURE; cluster_index++)
+		cluster_partition_port_cluster_changed(partition, cluster_index);
 	if (partition->port_previous_references)
 		csmemset(partition->port_previous_references, 0xFF, HALO_PORT_MAXIMUM_CLUSTER_REFERENCES * sizeof(long));
 	if (partition->port_cluster_data_references)
@@ -471,7 +568,8 @@ static long cluster_partition_port_add(
 	}
 	else
 	{
-		error(_error_silent, "WARNING: maximum %ss per map (%d) exceeded.", array->name, array->maximum_count);
+		/* port: once a map, the rest counted (reference_list_port_full) */
+		reference_list_port_full(array);
 	}
 
 	return reference_index;

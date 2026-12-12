@@ -89,6 +89,22 @@ extern boolean render_contrails_enabled;
 /* port: said once */
 static boolean reported_bad_change_color = FALSE;
 
+/* ---------- private code */
+
+/* port: a point's state to draw it in. A point added since the points last
+aged (on a frame between ticks, contrail_update_points, or by a projectile's
+hit, contrail_owner_collision) has none yet: its first, which it is going
+into */
+static struct contrail_point_state *contrail_point_state_get(
+	struct contrail_definition *definition,
+	struct contrail_point_datum const *point)
+{
+	return TAG_BLOCK_GET_ELEMENT(
+		&definition->states,
+		point->state_index == NONE ? 0 : point->state_index,
+		struct contrail_point_state);
+}
+
 /* ---------- public code */
 
 real contrail_fade(
@@ -102,9 +118,14 @@ real contrail_fade(
 	if (fade_mode)
 	{
 		real_vector3d to_camera;
+		real distance;
 
 		vector_from_points3d(world_point, &render.camera.position, &to_camera);
-		result = fabs(dot_product3d(world_normal, &to_camera) / magnitude3d(&to_camera));
+		distance = magnitude3d(&to_camera);
+		/* port: a point at the camera (a player's own projectile starts at
+		their eye) has no direction to fade by: unfaded, not 0/0, whose NaN
+		was the point's alpha */
+		result = distance > _real_epsilon ? fabs(dot_product3d(world_normal, &to_camera) / distance) : 1.f;
 
 		if (definition->flags & (1 << _contrail_fades_slowly_bit))
 			result = transition_function_evaluate(2, result);
@@ -189,10 +210,8 @@ static void render_contrail(
 				real_vector3d facing_normal;
 
 				point = datum_get(contrail_point_data, point_index);
-				state = TAG_BLOCK_GET_ELEMENT(
-					&definition->states,
-					point->state_index,
-					struct contrail_point_state);
+				/* port: contrail_point_state_get, not state -1 */
+				state = contrail_point_state_get(definition, point);
 				color_scale = 1.f;
 				if (state->scale_flags & (1 << _contrail_state_color_bit))
 					color_scale = point->density;
@@ -378,12 +397,13 @@ static void render_contrail(
 						_error_silent,
 						"contrail %s uses an unsupported render type.",
 						tag_get_name(contrail->definition_index));
-					/*
-					 * Original bug preserved: this return bypasses the buffer
-					 * unlock/delete calls and leaves current_lock_operation set.
-					 * A non-matching safety fix would route this arm through the
-					 * common cleanup at the end of the function.
-					 */
+					/* port: the Xbox's bug fixed: this return left the buffers
+					locked and allocated, and current_lock_operation set */
+					rasterizer_dynamic_triangles_unlock(triangle_buffer_index);
+					rasterizer_dynamic_vertices_unlock(vertex_buffer_index);
+					rasterizer_dynamic_triangles_delete(triangle_buffer_index);
+					rasterizer_dynamic_vertices_delete(vertex_buffer_index);
+					rasterizer_globals.current_lock_operation = _rasterizer_lock_none;
 					return;
 				}
 

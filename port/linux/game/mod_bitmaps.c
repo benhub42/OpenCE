@@ -27,9 +27,9 @@ same ratio, has each HUD placement that draws it
 its size, sharper. A bitmap the HUD draws that is not the map's redrawn so
 (its sprites made to other sizes: Halo PC's HUD is not the Xbox's) is left
 out, and the map's drawn. The HUD's digits are drawn as the digits tag
-says, whose bitmap's half HUD scale flag halves their size
-(hud_draw_numbers): a mod's digits twice the map's size get it, of the
-map's size lose it, and of any other are left out. Menus draw their bitmaps
+says (hud_draw_numbers). A same-size replacement keeps the map's digit
+scale. A double-size replacement can draw at half scale if the map's
+digits originally drew at full size. Menus draw their bitmaps
 in their widgets' bounds, whatever their size.
 
 A bitmap's pixels are read from the file as the texture cache loads them
@@ -37,9 +37,10 @@ A bitmap's pixels are read from the file as the texture cache loads them
 as the hardware wants them as a Custom Edition map's are
 (rasterizer_xbox_bitmap_rebuild_hardware_format); the renderer is told
 which keep their channels where Halo PC does (multipurpose maps and HUD
-meters: custom_edition_bitmaps.c). A bitmap whose pixels are more than a
-quarter of the texture cache is left out: it could not be drawn with what
-the map draws around it. A bitmap is drawn, not simulated: nothing a network
+meters: custom_edition_bitmaps.c), unless the mod's mod.toml says its keep
+them where the Xbox does (channel_order = "xbox": bitmaps taken from an Xbox
+map). A bitmap whose pixels are more than a quarter of the texture cache is
+left out: it could not be drawn with what the map draws around it. A bitmap is drawn, not simulated: nothing a network
 game's machines agree on reads one.
 
 The map's bitmap tag takes the file's values in place, so everything that
@@ -63,6 +64,7 @@ a bitmap made is kept until the map goes, as anything may still hold it.
 #include "tag_files/tag_groups.h"
 #include "cache_file_formats.h"
 #include "custom_edition_cache.h"
+#include "custom_edition_hud_scale.h"
 #include "mods.h"
 
 #include <stddef.h>
@@ -131,9 +133,6 @@ enum
 {
 	_bitmap_group_type_sprites = 3,
 	NUMBER_OF_BITMAP_GROUP_TYPES = 5,
-
-	/* (hud_draw.c's) */
-	_bitmap_group_half_hud_scale_bit = 4,
 };
 
 /* the HUD's digits' tag (hud_draw.c): their bitmap first */
@@ -975,18 +974,17 @@ static long hud_bitmaps_check(
 	return given_back;
 }
 
-/* Gives the map's digits back where the HUD cannot draw a mod's at the
-map's size, and has it draw the others at it, once each: how many were
-given back. The map draws its digits at their size, or half of it with
-the flag (a Custom Edition map's halved digits); a mod's twice the size get
-the flag where the map's have not, a mod's of the same size the map's. */
+/* Give back replacements the HUD cannot draw at the map's digit size. */
 static long hud_digits_check(
 	void)
 {
 	struct tag_iterator iterator;
 	long tag_index;
 	long given_back = 0;
+	unsigned short scale_mask = FLAG(CUSTOM_EDITION_BITMAP_HALF_HUD_SCALE_BIT);
 
+	if (custom_edition_cache_tags_loaded())
+		scale_mask |= FLAG(CUSTOM_EDITION_BITMAP_QUARTER_HUD_SCALE_BIT);
 	tag_iterator_new(&iterator, HUD_NUMBER_GROUP_TAG);
 	while ((tag_index = tag_iterator_next(&iterator)) != NONE)
 	{
@@ -995,22 +993,17 @@ static long hud_digits_check(
 		struct mod_bitmap_override *override = handle != NONE ? override_get(handle) : NULL;
 		struct mod_bitmap *made = override ? override->bitmap : NULL;
 
-		boolean map_half;
+		unsigned short map_scale_flags, scale_flags;
 
 		if (!made || made->tag_index != handle || made->digits)
 		{
 			continue;
 		}
-		map_half = TEST_FLAG(override->map_group.flags, _bitmap_group_half_hud_scale_bit);
-		if (difference(made->hud_scale, 1.f) < 0.01f || (difference(made->hud_scale, 0.5f) < 0.01f && !map_half))
-		{
-			boolean half = map_half || difference(made->hud_scale, 0.5f) < 0.01f;
-
-			SET_FLAG(made->group.flags, _bitmap_group_half_hud_scale_bit, half);
-			SET_FLAG(bitmap_group_get(handle)->flags, _bitmap_group_half_hud_scale_bit, half);
-			/* (its placements are not scaled: the digits' are their own) */
-			made->digits = TRUE;
-		}
+		map_scale_flags = override->map_group.flags & scale_mask;
+		if (difference(made->hud_scale, 1.f) < 0.01f)
+			scale_flags = map_scale_flags;
+		else if (!map_scale_flags && difference(made->hud_scale, 0.5f) < 0.01f)
+			scale_flags = FLAG(CUSTOM_EDITION_BITMAP_HALF_HUD_SCALE_BIT);
 		else
 		{
 			error(_error_silent, "mods: %s left out: the HUD draws digits at the map's size or twice it, not this one's",
@@ -1020,7 +1013,11 @@ static long hud_digits_check(
 			bitmap_unplug(handle, override);
 			bitmap_forget(made);
 			given_back++;
+			continue;
 		}
+		made->group.flags = (made->group.flags & ~scale_mask) | scale_flags;
+		bitmap_group_get(handle)->flags = made->group.flags;
+		made->digits = TRUE;
 	}
 
 	return given_back;
@@ -1216,6 +1213,15 @@ void mod_bitmaps_tags_unloaded(
 	return;
 }
 
+unsigned short mod_bitmaps_map_flags(long tag_index)
+{
+	struct mod_bitmap_override const *override = override_get(tag_index);
+
+	if (override && override->bitmap && override->bitmap->tag_index == tag_index)
+		return override->map_group.flags;
+	return bitmap_group_get(tag_index)->flags;
+}
+
 boolean mod_bitmaps_contain(
 	struct bitmap_data const *bitmap)
 {
@@ -1255,7 +1261,8 @@ boolean mod_bitmaps_read(
 	}
 	halo_custom_edition_texels_channels(
 		buffer,
-		mod_bitmaps_globals.orders_found || custom_edition_cache_tags_loaded() ?
+		!port_mods_file_xbox_channels(made->file) &&
+		(mod_bitmaps_globals.orders_found || custom_edition_cache_tags_loaded()) ?
 			(unsigned char)custom_edition_bitmap_channel_order(made->tag_index, (long)(bitmap - made->bitmaps)) :
 			_custom_edition_channels_xbox);
 	/* (on failure it logs, and the texture shows the pixels as read) */
